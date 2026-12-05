@@ -1,3 +1,9 @@
 {
-  "users": {}
+  "users": {
+    "1021776362": {
+      "items": {},
+      "state": "waiting_article",
+      "draft": null
+    }
+  }
 }
