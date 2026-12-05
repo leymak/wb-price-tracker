@@ -5,17 +5,46 @@ from pathlib import Path
 import time
 import urllib.request
 
-ARTICLE_IDS = [
+DEFAULT_ARTICLE_IDS = [
     169847231,
 ]
 
-TARGET_PRICES = {
+DEFAULT_TARGET_PRICES = {
     169847231: 1500.0,
 }
 
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 DATA_FILE = Path("prices.json")
 CARD_API_URL = "https://card.wb.ru/cards/v2/detail?appType=1&curr=rub&dest=-1257786&nm={nm_id}"
+
+
+def load_runtime_config():
+    article_ids = list(DEFAULT_ARTICLE_IDS)
+    target_prices = {int(k): float(v) for k, v in DEFAULT_TARGET_PRICES.items()}
+
+    raw_articles = os.environ.get("OVERRIDE_ARTICLES_JSON", "").strip()
+    if raw_articles:
+        try:
+            parsed_ids = json.loads(raw_articles)
+            if isinstance(parsed_ids, list) and parsed_ids:
+                article_ids = [int(x) for x in parsed_ids if int(x) > 0]
+        except Exception as exc:
+            print("[WARN] Не удалось разобрать OVERRIDE_ARTICLES_JSON: {exc}".format(exc=exc))
+
+    raw_targets = os.environ.get("OVERRIDE_TARGETS_JSON", "").strip()
+    if raw_targets:
+        try:
+            parsed_targets = json.loads(raw_targets)
+            if isinstance(parsed_targets, dict):
+                target_prices = {
+                    int(k): float(v)
+                    for k, v in parsed_targets.items()
+                    if v is not None and str(v).strip() != ""
+                }
+        except Exception as exc:
+            print("[WARN] Не удалось разобрать OVERRIDE_TARGETS_JSON: {exc}".format(exc=exc))
+
+    return article_ids, target_prices
 
 
 def send_ntfy(title, message, click_url):
@@ -88,6 +117,8 @@ def fetch_product_info(nm_id):
 
 
 def main():
+    article_ids, target_prices = load_runtime_config()
+
     if DATA_FILE.exists():
         data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
     else:
@@ -96,7 +127,7 @@ def main():
     products_store = data.setdefault("products", {})
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
-    for nm_id in ARTICLE_IDS:
+    for nm_id in article_ids:
         key = str(nm_id)
         info = fetch_product_info(nm_id)
         if info:
@@ -132,7 +163,7 @@ def main():
                     price=current_price,
                 ))
 
-            target = TARGET_PRICES.get(nm_id)
+            target = target_prices.get(nm_id)
             price_dropped_to_target = (
                 target is not None
                 and current_price <= target
