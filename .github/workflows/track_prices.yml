@@ -25,6 +25,8 @@ jobs:
           python-version: "3.12"
 
       - name: Run price parser
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
         run: python parser.py
 
       - name: Commit and push updated prices.json
