@@ -8,7 +8,10 @@ import urllib.request
 
 DATA_FILE = Path("data.json")
 PRICES_FILE = Path("prices.json")
-CARD_API_URL = "https://card.wb.ru/cards/v2/detail?appType=1&curr=rub&dest=-1257786&nm={nm_id}"
+CARD_API_URLS = [
+    "https://card.wb.ru/cards/v2/detail?appType=1&curr=rub&dest=-1257786&nm={nm_id}",
+    "https://card.wb.ru/cards/v1/detail?appType=1&curr=rub&dest=-1257786&nm={nm_id}",
+]
 
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 
@@ -23,6 +26,7 @@ MAIN_MENU_KB = {
 
 def send_tg(method: str, payload: dict) -> dict | None:
     if not TG_BOT_TOKEN:
+        print("[TG ERROR] TG_BOT_TOKEN is empty")
         return None
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/{method}"
     data = json.dumps(payload).encode("utf-8")
@@ -33,7 +37,7 @@ def send_tg(method: str, payload: dict) -> dict | None:
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except Exception as e:
         print(f"[TG ERROR] {method}: {e}")
@@ -48,39 +52,47 @@ def extract_article_id(raw_text: str) -> int | None:
 
 
 def fetch_wb_price(nm_id: int) -> dict | None:
-    url = CARD_API_URL.format(nm_id=nm_id)
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-            "Accept": "application/json",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return None
+    for template in CARD_API_URLS:
+        url = template.format(nm_id=nm_id)
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Accept": "*/*",
+                "Origin": "https://www.wildberries.ru",
+                "Referer": f"https://www.wildberries.ru/catalog/{nm_id}/detail.aspx",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            print(f"[WB ERROR] {nm_id}: {e}")
+            continue
 
-    prod = payload.get("data", {}).get("products", [{}])[0]
-    if not prod:
-        return None
+        products = payload.get("data", {}).get("products") or []
+        if not products:
+            continue
+        prod = products[0]
 
-    raw_price = None
-    sizes = prod.get("sizes")
-    if sizes and isinstance(sizes[0], dict):
-        raw_price = sizes[0].get("price", {}).get("product") or sizes[0].get("price", {}).get("total")
-    if raw_price is None:
-        raw_price = prod.get("salePriceU") or prod.get("priceU")
-    if raw_price is None:
-        return None
+        raw_price = None
+        sizes = prod.get("sizes") or []
+        for s in sizes:
+            if isinstance(s, dict) and s.get("price"):
+                raw_price = s["price"].get("product") or s["price"].get("total")
+                if raw_price:
+                    break
+        if raw_price is None:
+            raw_price = prod.get("salePriceU") or prod.get("priceU")
 
-    return {
-        "id": nm_id,
-        "name": prod.get("name", f"Артикул {nm_id}"),
-        "price": round(float(raw_price) / 100, 2),
-        "url": f"https://www.wildberries.ru/catalog/{nm_id}/detail.aspx",
-    }
+        price_val = round(float(raw_price) / 100, 2) if raw_price else None
+        return {
+            "id": nm_id,
+            "name": prod.get("name", f"Артикул {nm_id}"),
+            "price": price_val,
+            "url": f"https://www.wildberries.ru/catalog/{nm_id}/detail.aspx",
+        }
+    return None
 
 
 def send_user_items(chat_id: int, items: dict):
@@ -113,12 +125,23 @@ def send_user_items(chat_id: int, items: dict):
         )
 
 
-def handle_updates(users: dict):
-    updates_resp = send_tg("getUpdates", {"timeout": 5})
-    if not updates_resp or not updates_resp.get("ok"):
-        return
+def handle_updates(users: dict, last_update_id: int) -> int:
+    params = {"timeout": 5}
+    if last_update_id:
+        params["offset"] = last_update_id + 1
 
-    for u in updates_resp.get("result", []):
+    updates_resp = send_tg("getUpdates", params)
+    if not updates_resp or not updates_resp.get("ok"):
+        return last_update_id
+
+    results = updates_resp.get("result", [])
+    print(f"[TG] Received {len(results)} updates")
+
+    for u in results:
+        upd_id = u.get("update_id", 0)
+        if upd_id > last_update_id:
+            last_update_id = upd_id
+
         if "callback_query" in u:
             cb = u["callback_query"]
             chat_id = cb["message"]["chat"]["id"]
@@ -184,8 +207,9 @@ def handle_updates(users: dict):
                     "chat_id": chat_id,
                     "text": (
                         "👋 Привет! Я слежу за ценами на Wildberries.\n\n"
-                        "• Нажмите <b>➕ Добавить товар</b> — и просто отправьте артикул (или ссылку на товар), а затем желаемую цену.\n"
-                        "• Нажмите <b>📦 Мои товары</b> — чтобы посмотреть список и удалить лишнее кнопкой."
+                        "• Нажмите <b>➕ Добавить товар</b> — и отправьте артикул (или ссылку на товар), а затем желаемую цену.\n"
+                        "• Нажмите <b>📦 Мои товары</b> — чтобы посмотреть список и удалить лишнее кнопкой.\n\n"
+                        "⏱ Проверка сообщений и цен проходит автоматически каждые ~15 минут."
                     ),
                     "parse_mode": "HTML",
                     "reply_markup": MAIN_MENU_KB,
@@ -234,14 +258,19 @@ def handle_updates(users: dict):
 
             user_record["draft"] = wb_info
             user_record["state"] = "waiting_target"
+            price_line = (
+                f"Текущая цена: <b>{wb_info['price']} ₽</b>"
+                if wb_info["price"] is not None
+                else "Товар сейчас не в наличии (цены нет)"
+            )
             send_tg(
                 "sendMessage",
                 {
                     "chat_id": chat_id,
                     "text": (
                         f"Нашёл: <b>{wb_info['name']}</b>\n"
-                        f"Текущая цена: <b>{wb_info['price']} ₽</b>\n\n"
-                        f"Введите целевую цену в рублях (например, <code>180</code>) или нажмите кнопку ниже:"
+                        f"{price_line}\n\n"
+                        f"Введите целевую цену в рублях (например, <code>200</code>) или нажмите кнопку ниже:"
                     ),
                     "parse_mode": "HTML",
                     "reply_markup": {
@@ -262,7 +291,7 @@ def handle_updates(users: dict):
                     "sendMessage",
                     {
                         "chat_id": chat_id,
-                        "text": "Введите число больше нуля, например: <code>180</code>",
+                        "text": "Введите число больше нуля, например: <code>200</code>",
                         "parse_mode": "HTML",
                     },
                 )
@@ -298,6 +327,8 @@ def handle_updates(users: dict):
                 },
             )
 
+    return last_update_id
+
 
 def run_price_check(users: dict):
     all_art_ids = set()
@@ -308,7 +339,7 @@ def run_price_check(users: dict):
     current_prices = {}
     for art_id in all_art_ids:
         info = fetch_wb_price(art_id)
-        if info:
+        if info and info["price"] is not None:
             current_prices[str(art_id)] = info["price"]
             if PRICES_FILE.exists():
                 try:
@@ -362,17 +393,23 @@ def main():
         try:
             data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
         except Exception:
-            data = {"users": {}}
+            data = {"users": {}, "last_update_id": 0}
     else:
-        data = {"users": {}}
+        data = {"users": {}, "last_update_id": 0}
 
     users = data.get("users", {})
+    last_update_id = data.get("last_update_id", 0)
 
-    handle_updates(users)
+    last_update_id = handle_updates(users, last_update_id)
     run_price_check(users)
 
     DATA_FILE.write_text(
-        json.dumps({"users": users}, ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(
+            {"users": users, "last_update_id": last_update_id},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
     )
 
 
