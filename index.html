@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Мониторинг цен Wildberries</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #111318;
+      color: #f3f4f6;
+      margin: 0;
+      padding: 16px;
+    }
+    .grid {
+      display: grid;
+      gap: 12px;
+      max-width: 760px;
+      margin: 0 auto;
+    }
+    .card {
+      background: #1b1f2a;
+      border: 1px solid #2b3142;
+      border-radius: 12px;
+      padding: 14px;
+    }
+    .title {
+      font-size: 16px;
+      font-weight: 600;
+      margin: 0 0 6px;
+    }
+    .price {
+      font-size: 22px;
+      font-weight: 700;
+      color: #4ade80;
+      margin: 6px 0;
+    }
+    .meta {
+      font-size: 12px;
+      color: #9ca3af;
+      margin-bottom: 10px;
+    }
+    .history {
+      font-size: 13px;
+      border-top: 1px solid #2b3142;
+      padding-top: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    a {
+      color: #60a5fa;
+      text-decoration: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="grid" id="app">Загрузка истории цен...</div>
+
+  <script>
+    async function loadPrices() {
+      const app = document.getElementById("app");
+      try {
+        const res = await fetch(`./prices.json?t=${Date.now()}`);
+        const data = await res.json();
+        const items = Object.values(data.products || {});
+
+        if (!items.length) {
+          app.innerHTML = `<div class="card">История пока пуста. Запустите workflow в GitHub Actions.</div>`;
+          return;
+        }
+
+        app.innerHTML = items.map((item) => {
+          const hist = item.history || [];
+          const latest = hist[hist.length - 1];
+          const historyHtml = [...hist]
+            .reverse()
+            .slice(0, 10)
+            .map((h) => `<div>${h.date} — <strong>${h.price} ₽</strong></div>`)
+            .join("");
+
+          return `
+            <div class="card">
+              <div class="meta">${item.brand || "WB"} · Артикул ${item.id}</div>
+              <div class="title"><a href="${item.url}" target="_blank" rel="noopener">${item.name}</a></div>
+              <div class="price">${latest ? `${latest.price} ₽` : "—"}</div>
+              <div class="history">${historyHtml || "Нет записей"}</div>
+            </div>
+          `;
+        }).join("");
+      } catch (err) {
+        app.innerHTML = `<div class="card">Не удалось загрузить prices.json: ${err.message}</div>`;
+      }
+    }
+    loadPrices();
+  </script>
+</body>
+</html>
