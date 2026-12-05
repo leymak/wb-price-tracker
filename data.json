@@ -2,8 +2,9 @@
   "users": {
     "1021776362": {
       "items": {},
-      "state": "waiting_article",
+      "state": null,
       "draft": null
     }
-  }
+  },
+  "last_update_id": 542215567
 }
