@@ -1,0 +1,40 @@
+name: WB Price Tracker
+
+on:
+  schedule:
+    - cron: "0 */3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: wb-price-tracker
+  cancel-in-progress: true
+
+jobs:
+  update-prices:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run price parser
+        run: python parser.py
+
+      - name: Commit and push updated prices.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add prices.json
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: update WB prices [skip ci]"
+            git push
+          else
+            echo "No changes in prices.json"
+          fi
