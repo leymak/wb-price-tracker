@@ -1,186 +1,378 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime
 import os
 from pathlib import Path
+import re
 import time
 import urllib.request
 
-DEFAULT_ARTICLE_IDS = [
-    169847231,
-]
-
-DEFAULT_TARGET_PRICES = {
-    169847231: 1500.0,
-}
-
-NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
-DATA_FILE = Path("prices.json")
+DATA_FILE = Path("data.json")
+PRICES_FILE = Path("prices.json")
 CARD_API_URL = "https://card.wb.ru/cards/v2/detail?appType=1&curr=rub&dest=-1257786&nm={nm_id}"
 
+TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 
-def load_runtime_config():
-    article_ids = list(DEFAULT_ARTICLE_IDS)
-    target_prices = {int(k): float(v) for k, v in DEFAULT_TARGET_PRICES.items()}
-
-    raw_articles = os.environ.get("OVERRIDE_ARTICLES_JSON", "").strip()
-    if raw_articles:
-        try:
-            parsed_ids = json.loads(raw_articles)
-            if isinstance(parsed_ids, list) and parsed_ids:
-                article_ids = [int(x) for x in parsed_ids if int(x) > 0]
-        except Exception as exc:
-            print("[WARN] Не удалось разобрать OVERRIDE_ARTICLES_JSON: {exc}".format(exc=exc))
-
-    raw_targets = os.environ.get("OVERRIDE_TARGETS_JSON", "").strip()
-    if raw_targets:
-        try:
-            parsed_targets = json.loads(raw_targets)
-            if isinstance(parsed_targets, dict):
-                target_prices = {
-                    int(k): float(v)
-                    for k, v in parsed_targets.items()
-                    if v is not None and str(v).strip() != ""
-                }
-        except Exception as exc:
-            print("[WARN] Не удалось разобрать OVERRIDE_TARGETS_JSON: {exc}".format(exc=exc))
-
-    return article_ids, target_prices
+MAIN_MENU_KB = {
+    "keyboard": [
+        [{"text": "➕ Добавить товар"}, {"text": "📦 Мои товары"}],
+        [{"text": "❓ Помощь"}],
+    ],
+    "resize_keyboard": True,
+}
 
 
-def send_ntfy(title, message, click_url):
-    if not NTFY_TOPIC:
-        print("[INFO] NTFY_TOPIC не задан, push пропущен")
-        return
-
-    url = "https://ntfy.sh/{topic}".format(topic=NTFY_TOPIC)
+def send_tg(method: str, payload: dict) -> dict | None:
+    if not TG_BOT_TOKEN:
+        return None
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/{method}"
+    data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
-        data=message.encode("utf-8"),
+        data=data,
         method="POST",
-        headers={
-            "Title": title.encode("utf-8"),
-            "Click": click_url,
-            "Priority": "high",
-            "Tags": "chart_with_downwards_trend,shopping_cart",
-        },
+        headers={"Content-Type": "application/json"},
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
-            print("[PUSH] Отправлено ({status}): {title}".format(status=resp.status, title=title))
-    except Exception as exc:
-        print("[WARN] Ошибка отправки push: {exc}".format(exc=exc))
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        print(f"[TG ERROR] {method}: {e}")
+        return None
 
 
-def fetch_product_info(nm_id):
+def extract_article_id(raw_text: str) -> int | None:
+    match = re.search(r"(\d{5,12})", raw_text)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def fetch_wb_price(nm_id: int) -> dict | None:
     url = CARD_API_URL.format(nm_id=nm_id)
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
             "Accept": "application/json",
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=10) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
-    except Exception as exc:
-        print("[WARN] Ошибка запроса для {nm_id}: {exc}".format(nm_id=nm_id, exc=exc))
+    except Exception:
         return None
 
-    products = payload.get("data", {}).get("products", [])
-    if not products:
-        print("[WARN] Товар {nm_id} не найден в ответе".format(nm_id=nm_id))
+    prod = payload.get("data", {}).get("products", [{}])[0]
+    if not prod:
         return None
 
-    item = products[0]
-    name = item.get("name", "Артикул {nm_id}".format(nm_id=nm_id))
-    brand = item.get("brand", "")
-
-    price_raw = None
-    sizes = item.get("sizes") or []
+    raw_price = None
+    sizes = prod.get("sizes")
     if sizes and isinstance(sizes[0], dict):
-        price_obj = sizes[0].get("price") or {}
-        price_raw = price_obj.get("product") or price_obj.get("total")
-
-    if price_raw is None:
-        price_raw = item.get("salePriceU") or item.get("priceU")
-
-    if price_raw is None:
-        print("[WARN] Не удалось определить цену для {nm_id}".format(nm_id=nm_id))
+        raw_price = sizes[0].get("price", {}).get("product") or sizes[0].get("price", {}).get("total")
+    if raw_price is None:
+        raw_price = prod.get("salePriceU") or prod.get("priceU")
+    if raw_price is None:
         return None
 
     return {
-        "name": name,
-        "brand": brand,
-        "price": round(float(price_raw) / 100, 2),
+        "id": nm_id,
+        "name": prod.get("name", f"Артикул {nm_id}"),
+        "price": round(float(raw_price) / 100, 2),
+        "url": f"https://www.wildberries.ru/catalog/{nm_id}/detail.aspx",
     }
 
 
-def main():
-    article_ids, target_prices = load_runtime_config()
+def send_user_items(chat_id: int, items: dict):
+    if not items:
+        send_tg(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": "Список пока пуст. Нажмите «➕ Добавить товар» внизу.",
+                "reply_markup": MAIN_MENU_KB,
+            },
+        )
+        return
 
-    if DATA_FILE.exists():
-        data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
-    else:
-        data = {"products": {}}
+    for k, v in items.items():
+        target_str = f"{v['target']} ₽" if v.get("target") is not None else "не задана"
+        inline_kb = {
+            "inline_keyboard": [
+                [{"text": "🗑 Удалить", "callback_data": f"del:{k}"}]
+            ]
+        }
+        send_tg(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": f"📦 <b>{v['name']}</b>\nАртикул: {k}\nЦелевая цена: {target_str}\n<a href='{v['url']}'>Открыть на WB</a>",
+                "parse_mode": "HTML",
+                "reply_markup": inline_kb,
+            },
+        )
 
-    products_store = data.setdefault("products", {})
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
-    for nm_id in article_ids:
-        key = str(nm_id)
-        info = fetch_product_info(nm_id)
-        if info:
-            product_url = "https://www.wildberries.ru/catalog/{nm_id}/detail.aspx".format(nm_id=nm_id)
-            entry = products_store.setdefault(
-                key,
+def handle_updates(users: dict):
+    updates_resp = send_tg("getUpdates", {"timeout": 5})
+    if not updates_resp or not updates_resp.get("ok"):
+        return
+
+    for u in updates_resp.get("result", []):
+        if "callback_query" in u:
+            cb = u["callback_query"]
+            chat_id = cb["message"]["chat"]["id"]
+            data = cb.get("data", "")
+
+            if data.startswith("del:"):
+                del_id = data.split(":", 1)[1]
+                user_record = users.setdefault(str(chat_id), {})
+                items = user_record.setdefault("items", {})
+                if del_id in items:
+                    del items[del_id]
+                    send_tg(
+                        "editMessageText",
+                        {
+                            "chat_id": chat_id,
+                            "message_id": cb["message"]["message_id"],
+                            "text": f"✅ Артикул {del_id} удалён из отслеживания.",
+                        },
+                    )
+            elif data == "skip_target":
+                user_record = users.setdefault(str(chat_id), {})
+                draft = user_record.get("draft")
+                if draft:
+                    items = user_record.setdefault("items", {})
+                    nm_key = str(draft["id"])
+                    items[nm_key] = {
+                        "name": draft["name"],
+                        "target": None,
+                        "url": draft["url"],
+                        "last_notified": None,
+                    }
+                    user_record["state"] = None
+                    user_record["draft"] = None
+                    send_tg(
+                        "editMessageText",
+                        {
+                            "chat_id": chat_id,
+                            "message_id": cb["message"]["message_id"],
+                            "text": f"✅ Добавлено: <b>{draft['name']}</b> (без порога цены).",
+                            "parse_mode": "HTML",
+                        },
+                    )
+
+            send_tg("answerCallbackQuery", {"callback_query_id": cb["id"]})
+            continue
+
+        if "message" in u and "text" in u["message"]:
+            chat_id = u["message"]["chat"]["id"]
+            text = u["message"]["text"].strip()
+        else:
+            continue
+
+        user_record = users.setdefault(str(chat_id), {})
+        items = user_record.setdefault("items", {})
+        state = user_record.get("state")
+
+        if text == "/start" or text == "❓ Помощь":
+            user_record["state"] = None
+            user_record["draft"] = None
+            send_tg(
+                "sendMessage",
                 {
-                    "id": nm_id,
-                    "name": info["name"],
-                    "brand": info["brand"],
-                    "url": product_url,
-                    "history": [],
+                    "chat_id": chat_id,
+                    "text": (
+                        "👋 Привет! Я слежу за ценами на Wildberries.\n\n"
+                        "• Нажмите <b>➕ Добавить товар</b> — и просто отправьте артикул (или ссылку на товар), а затем желаемую цену.\n"
+                        "• Нажмите <b>📦 Мои товары</b> — чтобы посмотреть список и удалить лишнее кнопкой."
+                    ),
+                    "parse_mode": "HTML",
+                    "reply_markup": MAIN_MENU_KB,
                 },
             )
-            entry["name"] = info["name"]
-            entry["brand"] = info["brand"]
-
-            history = entry["history"]
-            prev_price = history[-1]["price"] if history else None
-            current_price = info["price"]
-
-            if prev_price is None or prev_price != current_price:
-                history.append({"date": now_iso, "price": current_price})
-                print("[OK] {nm_id} ({name}): {price} ₽ ({dt})".format(
-                    nm_id=nm_id,
-                    name=info["name"],
-                    price=current_price,
-                    dt=now_iso,
-                ))
-            else:
-                print("[SKIP] {nm_id}: цена не изменилась ({price} ₽)".format(
-                    nm_id=nm_id,
-                    price=current_price,
-                ))
-
-            target = target_prices.get(nm_id)
-            price_dropped_to_target = (
-                target is not None
-                and current_price <= target
-                and (prev_price is None or prev_price > target or current_price < prev_price)
+        elif text == "➕ Добавить товар":
+            user_record["state"] = "waiting_article"
+            user_record["draft"] = None
+            send_tg(
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": "Пришлите артикул товара Wildberries (только цифры) или ссылку на карточку товара:",
+                    "reply_markup": MAIN_MENU_KB,
+                },
             )
-            if price_dropped_to_target:
-                send_ntfy(
-                    title="WB: {price} ₽ (цель {target} ₽)".format(price=current_price, target=target),
-                    message="{name} — цена сейчас {price} ₽".format(name=info["name"], price=current_price),
-                    click_url=product_url,
+        elif text == "📦 Мои товары":
+            user_record["state"] = None
+            send_user_items(chat_id, items)
+        elif state == "waiting_article":
+            nm_id = extract_article_id(text)
+            if not nm_id:
+                send_tg(
+                    "sendMessage",
+                    {
+                        "chat_id": chat_id,
+                        "text": "Не вижу артикул. Пришлите цифры артикула, например: <code>147274738</code>",
+                        "parse_mode": "HTML",
+                        "reply_markup": MAIN_MENU_KB,
+                    },
                 )
+                continue
 
-        time.sleep(1.5)
+            wb_info = fetch_wb_price(nm_id)
+            if not wb_info:
+                send_tg(
+                    "sendMessage",
+                    {
+                        "chat_id": chat_id,
+                        "text": f"Не удалось найти товар с артикулом <b>{nm_id}</b> на WB. Проверьте номер и отправьте снова:",
+                        "parse_mode": "HTML",
+                        "reply_markup": MAIN_MENU_KB,
+                    },
+                )
+                continue
+
+            user_record["draft"] = wb_info
+            user_record["state"] = "waiting_target"
+            send_tg(
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": (
+                        f"Нашёл: <b>{wb_info['name']}</b>\n"
+                        f"Текущая цена: <b>{wb_info['price']} ₽</b>\n\n"
+                        f"Введите целевую цену в рублях (например, <code>180</code>) или нажмите кнопку ниже:"
+                    ),
+                    "parse_mode": "HTML",
+                    "reply_markup": {
+                        "inline_keyboard": [
+                            [{"text": "⏭ Не задавать порог", "callback_data": "skip_target"}]
+                        ]
+                    },
+                },
+            )
+        elif state == "waiting_target":
+            cleaned = text.replace(",", ".").replace("₽", "").strip()
+            try:
+                target_price = float(cleaned)
+                if target_price <= 0:
+                    raise ValueError()
+            except ValueError:
+                send_tg(
+                    "sendMessage",
+                    {
+                        "chat_id": chat_id,
+                        "text": "Введите число больше нуля, например: <code>180</code>",
+                        "parse_mode": "HTML",
+                    },
+                )
+                continue
+
+            draft = user_record.get("draft")
+            if draft:
+                nm_key = str(draft["id"])
+                items[nm_key] = {
+                    "name": draft["name"],
+                    "target": target_price,
+                    "url": draft["url"],
+                    "last_notified": None,
+                }
+                user_record["state"] = None
+                user_record["draft"] = None
+                send_tg(
+                    "sendMessage",
+                    {
+                        "chat_id": chat_id,
+                        "text": f"✅ Готово! Буду следить за <b>{draft['name']}</b> и пришлю сигнал при цене ≤ <b>{target_price} ₽</b>.",
+                        "parse_mode": "HTML",
+                        "reply_markup": MAIN_MENU_KB,
+                    },
+                )
+        else:
+            send_tg(
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": "Используйте кнопки меню внизу экрана.",
+                    "reply_markup": MAIN_MENU_KB,
+                },
+            )
+
+
+def run_price_check(users: dict):
+    all_art_ids = set()
+    for u in users.values():
+        for art_id in u.get("items", {}):
+            all_art_ids.add(int(art_id))
+
+    current_prices = {}
+    for art_id in all_art_ids:
+        info = fetch_wb_price(art_id)
+        if info:
+            current_prices[str(art_id)] = info["price"]
+            if PRICES_FILE.exists():
+                try:
+                    p_data = json.loads(PRICES_FILE.read_text(encoding="utf-8"))
+                except Exception:
+                    p_data = {"products": {}}
+            else:
+                p_data = {"products": {}}
+
+            prod_entry = p_data["products"].setdefault(
+                str(art_id), {"id": art_id, "name": info["name"], "history": []}
+            )
+            now_iso = datetime.now().strftime("%Y-%m-%d %H:%M")
+            if not prod_entry["history"] or prod_entry["history"][-1]["price"] != info["price"]:
+                prod_entry["history"].append({"date": now_iso, "price": info["price"]})
+
+            PRICES_FILE.write_text(
+                json.dumps(p_data, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+
+        time.sleep(1)
+
+    for chat_id, u_info in users.items():
+        items = u_info.get("items", {})
+        for art_id, item_data in items.items():
+            curr = current_prices.get(art_id)
+            target = item_data.get("target")
+            if curr is not None and target is not None and curr <= target:
+                last_notified = item_data.get("last_notified")
+                if last_notified != curr:
+                    msg = (
+                        f"🔥 <b>Цена упала!</b>\n\n"
+                        f"{item_data['name']}\n"
+                        f"Текущая цена: <b>{curr} ₽</b> (Цель: {target} ₽)\n"
+                        f"<a href='{item_data['url']}'>Перейти на Wildberries</a>"
+                    )
+                    res = send_tg(
+                        "sendMessage",
+                        {
+                            "chat_id": int(chat_id),
+                            "text": msg,
+                            "parse_mode": "HTML",
+                        },
+                    )
+                    if res and res.get("ok"):
+                        item_data["last_notified"] = curr
+
+
+def main():
+    if DATA_FILE.exists():
+        try:
+            data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            data = {"users": {}}
+    else:
+        data = {"users": {}}
+
+    users = data.get("users", {})
+
+    handle_updates(users)
+    run_price_check(users)
 
     DATA_FILE.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
+        json.dumps({"users": users}, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
 
