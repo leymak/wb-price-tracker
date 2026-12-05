@@ -195,11 +195,14 @@
     <div class="panel">
       <div class="panel-title">Добавить артикул Wildberries и целевую цену</div>
       <form class="add-form" id="addForm">
-        <input id="articleInput" type="number" min="1" placeholder="Артикул WB (например, 169847231)" required />
+        <input id="articleInput" type="number" min="1" placeholder="Артикул WB (например, 147274738)" required />
         <input id="targetInput" type="number" step="0.01" min="0" placeholder="Целевая цена, ₽ (необязательно)" />
-        <button type="submit">Добавить / Загрузить цену</button>
+        <button type="submit">Добавить в список</button>
         <button type="button" class="secondary" id="resetBtn">Сбросить к JSON</button>
       </form>
+      <div class="hint">
+        WB часто блокирует прямые запросы из браузера (HTTP 403), поэтому артикул добавляется в список сразу, а фактическую цену с WB забирает парсер в GitHub Actions после нажатия «Отправить и запустить парсер в GitHub».
+      </div>
     </div>
 
     <div class="toolbar">
@@ -226,7 +229,7 @@
       </div>
       <div id="ghStatus" class="status-msg"></div>
       <div class="hint">
-        Репозиторий и ветка подставляются автоматически по адресу страницы GitHub Pages, если удалось определить их из URL. Токен хранится только в <code>localStorage</code> этого браузера и используется для вызова <code>workflow_dispatch</code>.
+        Репозиторий и ветка подставляются автоматически по адресу страницы GitHub Pages. Токен хранится только в <code>localStorage</code> этого браузера.
       </div>
     </div>
   </div>
@@ -261,7 +264,6 @@
     }
 
     function detectRepoFromLocation() {
-      // Для GitHub Pages вида https://<owner>.github.io/<repo>/
       const host = window.location.hostname;
       const parts = window.location.pathname.split("/").filter(Boolean);
       if (host.endsWith(".github.io") && parts.length >= 1) {
@@ -297,7 +299,7 @@
       return payload;
     }
 
-    async function fetchLiveWbPrice(nmId) {
+    async function tryFetchLiveWbPrice(nmId) {
       const url = `https://card.wb.ru/cards/v2/detail?appType=1&curr=rub&dest=-1257786&nm=${nmId}`;
       const res = await fetch(url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -410,7 +412,7 @@
               </div>
 
               <div class="price-row">
-                <div class="price">${item.latestPrice !== null ? `${item.latestPrice} ₽` : "—"}</div>
+                <div class="price">${item.latestPrice !== null ? `${item.latestPrice} ₽` : "Ожидает парсер"}</div>
                 ${dropBadge}
                 ${targetBadge}
               </div>
@@ -425,7 +427,7 @@
                 <canvas id="chart-${idx}"></canvas>
               </div>
 
-              <div class="history">${historyHtml || "Нет записей"}</div>
+              <div class="history">${historyHtml || "Записей пока нет — нажмите «Отправить и запустить парсер в GitHub»"}</div>
             </div>
           `;
         })
@@ -501,35 +503,35 @@
       const key = String(nmId);
       const targetPrice = targetRaw === "" ? (itemsMap[key]?.targetPrice ?? null) : Number(targetRaw);
 
-      try {
-        const live = await fetchLiveWbPrice(nmId);
-        const existing = itemsMap[key] || {
-          id: nmId,
-          name: live.name,
-          brand: live.brand,
-          url: `https://www.wildberries.ru/catalog/${nmId}/detail.aspx`,
-          history: [],
-          targetPrice: null,
-        };
+      const existing = itemsMap[key] || {
+        id: nmId,
+        name: `Артикул ${nmId}`,
+        brand: "WB",
+        url: `https://www.wildberries.ru/catalog/${nmId}/detail.aspx`,
+        history: [],
+        targetPrice: null,
+      };
+      existing.targetPrice = targetPrice;
 
+      try {
+        const live = await tryFetchLiveWbPrice(nmId);
         existing.name = live.name;
         existing.brand = live.brand;
-        existing.targetPrice = targetPrice;
-
         const last = existing.history[existing.history.length - 1];
         if (!last || Number(last.price) !== live.price) {
           existing.history.push({ date: nowLabel(), price: live.price });
         }
-
-        itemsMap[key] = existing;
-        saveLocal();
-        render();
-
-        document.getElementById("articleInput").value = "";
-        document.getElementById("targetInput").value = "";
       } catch (err) {
-        alert(`Не удалось загрузить артикул ${nmId}: ${err.message}`);
+        // Не блокируем добавление при 403/CORS — цену соберет GitHub Actions
+        console.warn("Live fetch skipped:", err.message);
       }
+
+      itemsMap[key] = existing;
+      saveLocal();
+      render();
+
+      document.getElementById("articleInput").value = "";
+      document.getElementById("targetInput").value = "";
     });
 
     document.getElementById("resetBtn").addEventListener("click", async () => {
