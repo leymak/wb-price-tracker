@@ -1,19 +1,48 @@
 import json
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import time
 import urllib.request
 
-# Список артикулов (nmId) для отслеживания
 ARTICLE_IDS = [
-    169847231,  # замените на нужные артикулы WB
+    169847231,
 ]
 
+TARGET_PRICES = {
+    169847231: 1500.0,
+}
+
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 DATA_FILE = Path("prices.json")
 CARD_API_URL = "https://card.wb.ru/cards/v2/detail?appType=1&curr=rub&dest=-1257786&nm={nm_id}"
 
 
-def fetch_product_info(nm_id: int) -> dict | None:
+def send_ntfy(title, message, click_url):
+    if not NTFY_TOPIC:
+        print("[INFO] NTFY_TOPIC не задан, push пропущен")
+        return
+
+    url = "https://ntfy.sh/{topic}".format(topic=NTFY_TOPIC)
+    req = urllib.request.Request(
+        url,
+        data=message.encode("utf-8"),
+        method="POST",
+        headers={
+            "Title": title.encode("utf-8"),
+            "Click": click_url,
+            "Priority": "high",
+            "Tags": "chart_with_downwards_trend,shopping_cart",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            print("[PUSH] Отправлено ({status}): {title}".format(status=resp.status, title=title))
+    except Exception as exc:
+        print("[WARN] Ошибка отправки push: {exc}".format(exc=exc))
+
+
+def fetch_product_info(nm_id):
     url = CARD_API_URL.format(nm_id=nm_id)
     req = urllib.request.Request(
         url,
@@ -26,19 +55,18 @@ def fetch_product_info(nm_id: int) -> dict | None:
         with urllib.request.urlopen(req, timeout=15) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except Exception as exc:
-        print(f"[WARN] Ошибка запроса для {nm_id}: {exc}")
+        print("[WARN] Ошибка запроса для {nm_id}: {exc}".format(nm_id=nm_id, exc=exc))
         return None
 
     products = payload.get("data", {}).get("products", [])
     if not products:
-        print(f"[WARN] Товар {nm_id} не найден в ответе")
+        print("[WARN] Товар {nm_id} не найден в ответе".format(nm_id=nm_id))
         return None
 
     item = products[0]
-    name = item.get("name", f"Артикул {nm_id}")
+    name = item.get("name", "Артикул {nm_id}".format(nm_id=nm_id))
     brand = item.get("brand", "")
 
-    # Цена может лежать в sizes[0].price.product или totalPrice
     price_raw = None
     sizes = item.get("sizes") or []
     if sizes and isinstance(sizes[0], dict):
@@ -49,7 +77,7 @@ def fetch_product_info(nm_id: int) -> dict | None:
         price_raw = item.get("salePriceU") or item.get("priceU")
 
     if price_raw is None:
-        print(f"[WARN] Не удалось определить цену для {nm_id}")
+        print("[WARN] Не удалось определить цену для {nm_id}".format(nm_id=nm_id))
         return None
 
     return {
@@ -59,7 +87,7 @@ def fetch_product_info(nm_id: int) -> dict | None:
     }
 
 
-def main() -> None:
+def main():
     if DATA_FILE.exists():
         data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
     else:
@@ -72,13 +100,14 @@ def main() -> None:
         key = str(nm_id)
         info = fetch_product_info(nm_id)
         if info:
+            product_url = "https://www.wildberries.ru/catalog/{nm_id}/detail.aspx".format(nm_id=nm_id)
             entry = products_store.setdefault(
                 key,
                 {
                     "id": nm_id,
                     "name": info["name"],
                     "brand": info["brand"],
-                    "url": f"https://www.wildberries.ru/catalog/{nm_id}/detail.aspx",
+                    "url": product_url,
                     "history": [],
                 },
             )
@@ -86,12 +115,35 @@ def main() -> None:
             entry["brand"] = info["brand"]
 
             history = entry["history"]
-            # Пишем точку, если истории еще нет или цена изменилась
-            if not history or history[-1]["price"] != info["price"]:
-                history.append({"date": now_iso, "price": info["price"]})
-                print(f"[OK] {nm_id} ({info['name']}): {info['price']} ₽ ({now_iso})")
+            prev_price = history[-1]["price"] if history else None
+            current_price = info["price"]
+
+            if prev_price is None or prev_price != current_price:
+                history.append({"date": now_iso, "price": current_price})
+                print("[OK] {nm_id} ({name}): {price} ₽ ({dt})".format(
+                    nm_id=nm_id,
+                    name=info["name"],
+                    price=current_price,
+                    dt=now_iso,
+                ))
             else:
-                print(f"[SKIP] {nm_id}: цена не изменилась ({info['price']} ₽)")
+                print("[SKIP] {nm_id}: цена не изменилась ({price} ₽)".format(
+                    nm_id=nm_id,
+                    price=current_price,
+                ))
+
+            target = TARGET_PRICES.get(nm_id)
+            price_dropped_to_target = (
+                target is not None
+                and current_price <= target
+                and (prev_price is None or prev_price > target or current_price < prev_price)
+            )
+            if price_dropped_to_target:
+                send_ntfy(
+                    title="WB: {price} ₽ (цель {target} ₽)".format(price=current_price, target=target),
+                    message="{name} — цена сейчас {price} ₽".format(name=info["name"], price=current_price),
+                    click_url=product_url,
+                )
 
         time.sleep(1.5)
 
