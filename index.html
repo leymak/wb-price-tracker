@@ -4,7 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Мониторинг цен Wildberries</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <style>
+    * {
+      box-sizing: border-box;
+    }
     body {
       font-family: system-ui, -apple-system, sans-serif;
       background: #111318;
@@ -12,38 +16,75 @@
       margin: 0;
       padding: 16px;
     }
+    .container {
+      max-width: 780px;
+      margin: 0 auto;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .toolbar input,
+    .toolbar select {
+      background: #1b1f2a;
+      color: #f3f4f6;
+      border: 1px solid #2b3142;
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 14px;
+    }
+    .toolbar input {
+      flex: 1 1 220px;
+    }
     .grid {
       display: grid;
-      gap: 12px;
-      max-width: 760px;
-      margin: 0 auto;
+      gap: 14px;
     }
     .card {
       background: #1b1f2a;
       border: 1px solid #2b3142;
       border-radius: 12px;
-      padding: 14px;
+      padding: 16px;
     }
     .title {
       font-size: 16px;
       font-weight: 600;
       margin: 0 0 6px;
     }
+    .price-row {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      margin: 6px 0 12px;
+    }
     .price {
-      font-size: 22px;
+      font-size: 24px;
       font-weight: 700;
       color: #4ade80;
-      margin: 6px 0;
+    }
+    .badge {
+      font-size: 12px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: rgba(74, 222, 128, 0.14);
+      color: #4ade80;
     }
     .meta {
       font-size: 12px;
       color: #9ca3af;
-      margin-bottom: 10px;
+      margin-bottom: 6px;
+    }
+    .chart-box {
+      position: relative;
+      height: 200px;
+      margin: 10px 0 14px;
     }
     .history {
       font-size: 13px;
       border-top: 1px solid #2b3142;
-      padding-top: 8px;
+      padding-top: 10px;
       display: flex;
       flex-direction: column;
       gap: 4px;
@@ -55,43 +96,158 @@
   </style>
 </head>
 <body>
-  <div class="grid" id="app">Загрузка истории цен...</div>
+  <div class="container">
+    <div class="toolbar">
+      <input id="searchInput" type="text" placeholder="Поиск по названию, бренду или артикулу..." />
+      <select id="sortSelect">
+        <option value="default">Без сортировки</option>
+        <option value="priceAsc">Цена: по возрастанию</option>
+        <option value="priceDesc">Цена: по убыванию</option>
+        <option value="dropDesc">Скидка от максимума: больше</option>
+      </select>
+    </div>
+    <div class="grid" id="app">Загрузка истории цен...</div>
+  </div>
 
   <script>
-    async function loadPrices() {
+    let allItems = [];
+    let charts = [];
+
+    function enrichItem(item) {
+      const hist = item.history || [];
+      const latestPrice = hist.length ? Number(hist[hist.length - 1].price) : null;
+      const maxPrice = hist.length ? Math.max(...hist.map((h) => Number(h.price))) : null;
+      const dropPercent =
+        latestPrice !== null && maxPrice && maxPrice > 0
+          ? Math.round(((maxPrice - latestPrice) / maxPrice) * 100)
+          : 0;
+
+      return {
+        ...item,
+        hist,
+        latestPrice,
+        maxPrice,
+        dropPercent,
+      };
+    }
+
+    function renderItems() {
       const app = document.getElementById("app");
-      try {
-        const res = await fetch(`./prices.json?t=${Date.now()}`);
-        const data = await res.json();
-        const items = Object.values(data.products || {});
+      const query = document.getElementById("searchInput").value.trim().toLowerCase();
+      const sortMode = document.getElementById("sortSelect").value;
 
-        if (!items.length) {
-          app.innerHTML = `<div class="card">История пока пуста. Запустите workflow в GitHub Actions.</div>`;
-          return;
-        }
+      charts.forEach((ch) => ch.destroy());
+      charts = [];
 
-        app.innerHTML = items.map((item) => {
-          const hist = item.history || [];
-          const latest = hist[hist.length - 1];
-          const historyHtml = [...hist]
+      let filtered = allItems.filter((it) => {
+        if (!query) return true;
+        const hay = `${it.name || ""} ${it.brand || ""} ${it.id || ""}`.toLowerCase();
+        return hay.includes(query);
+      });
+
+      if (sortMode === "priceAsc") {
+        filtered = [...filtered].sort((a, b) => (a.latestPrice ?? Infinity) - (b.latestPrice ?? Infinity));
+      } else if (sortMode === "priceDesc") {
+        filtered = [...filtered].sort((a, b) => (b.latestPrice ?? -Infinity) - (a.latestPrice ?? -Infinity));
+      } else if (sortMode === "dropDesc") {
+        filtered = [...filtered].sort((a, b) => b.dropPercent - a.dropPercent);
+      }
+
+      if (!filtered.length) {
+        app.innerHTML = `<div class="card">Ничего не найдено или история пока пуста. Запустите workflow в GitHub Actions.</div>`;
+        return;
+      }
+
+      app.innerHTML = filtered
+        .map((item, idx) => {
+          const historyHtml = [...item.hist]
             .reverse()
-            .slice(0, 10)
+            .slice(0, 8)
             .map((h) => `<div>${h.date} — <strong>${h.price} ₽</strong></div>`)
             .join("");
+
+          const badgeHtml =
+            item.dropPercent > 0
+              ? `<span class="badge">-${item.dropPercent}% от макс. (${item.maxPrice} ₽)</span>`
+              : "";
 
           return `
             <div class="card">
               <div class="meta">${item.brand || "WB"} · Артикул ${item.id}</div>
               <div class="title"><a href="${item.url}" target="_blank" rel="noopener">${item.name}</a></div>
-              <div class="price">${latest ? `${latest.price} ₽` : "—"}</div>
+              <div class="price-row">
+                <div class="price">${item.latestPrice !== null ? `${item.latestPrice} ₽` : "—"}</div>
+                ${badgeHtml}
+              </div>
+              <div class="chart-box">
+                <canvas id="chart-${idx}"></canvas>
+              </div>
               <div class="history">${historyHtml || "Нет записей"}</div>
             </div>
           `;
-        }).join("");
+        })
+        .join("");
+
+      filtered.forEach((item, idx) => {
+        if (!item.hist.length) return;
+        const canvas = document.getElementById(`chart-${idx}`);
+        if (!canvas) return;
+        const ctx = canvas.getContext("2d");
+
+        const chart = new Chart(ctx, {
+          type: "line",
+          data: {
+            labels: item.hist.map((h) => h.date.replace(" UTC", "")),
+            datasets: [
+              {
+                label: "Цена, ₽",
+                data: item.hist.map((h) => h.price),
+                borderColor: "#4ade80",
+                backgroundColor: "rgba(74, 222, 128, 0.15)",
+                borderWidth: 2,
+                pointRadius: 3,
+                fill: true,
+                tension: 0.25,
+              },
+            ],
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {
+              legend: { display: false },
+            },
+            scales: {
+              x: {
+                ticks: { color: "#9ca3af", maxTicksLimit: 5 },
+                grid: { color: "rgba(156, 163, 175, 0.1)" },
+              },
+              y: {
+                ticks: { color: "#9ca3af" },
+                grid: { color: "rgba(156, 163, 175, 0.12)" },
+              },
+            },
+          },
+        });
+
+        charts.push(chart);
+      });
+    }
+
+    async function loadPrices() {
+      const app = document.getElementById("app");
+      try {
+        const res = await fetch(`./prices.json?t=${Date.now()}`);
+        const data = await res.json();
+        allItems = Object.values(data.products || {}).map(enrichItem);
+        renderItems();
       } catch (err) {
         app.innerHTML = `<div class="card">Не удалось загрузить prices.json: ${err.message}</div>`;
       }
     }
+
+    document.getElementById("searchInput").addEventListener("input", renderItems);
+    document.getElementById("sortSelect").addEventListener("change", renderItems);
     loadPrices();
   </script>
 </body>
